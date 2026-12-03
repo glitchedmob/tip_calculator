@@ -1,81 +1,199 @@
-name: Build and Upload app
+name: TestFlight
+run-name: TestFlight ${{ inputs.release_tag || github.event.release.tag_name }}
+
 on:
   release:
-    types: [ created ]
-jobs:
-  build:
-    runs-on: [macos-latest]
-    steps:
-      - uses: actions/checkout@v3
-      - name: Install certificate and provisioning profile
-        env:
-          SIGNING_CERTIFICATE_P12_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_P12_PASSWORD }}
-          SIGNING_CERTIFICATE_P12_BASE64: ${{ secrets.SIGNING_CERTIFICATE_P12_BASE64 }}
-          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
-        run: |
-          CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate.p12
-          PUBLIC_CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate_public.crt
-          PROVISIONING_PROFILE_PATH=$RUNNER_TEMP/build_pp.mobileprovision
-          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
-          
-          echo -n $SIGNING_CERTIFICATE_P12_BASE64 | base64 --decode -o $CERTIFICATE_PATH
-          echo -n $PROVISIONING_PROFILE_BASE64 | base64 --decode -o $PROVISIONING_PROFILE_PATH
-          
-          security create-keychain -p $SIGNING_CERTIFICATE_P12_PASSWORD $KEYCHAIN_PATH
-          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
-          security unlock-keychain -p $SIGNING_CERTIFICATE_P12_PASSWORD $KEYCHAIN_PATH
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published iOS release tag, such as ios/v1.0.10+11
+        type: string
+        required: true
+      release_sha:
+        description: Full commit SHA of the release tag
+        type: string
+        required: true
 
-          security list-keychain -d user -s $KEYCHAIN_PATH
-          
-          security import $CERTIFICATE_PATH -P $SIGNING_CERTIFICATE_P12_PASSWORD -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
-          
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          cp $PROVISIONING_PROFILE_PATH ~/Library/MobileDevice/Provisioning\ Profiles
-          cd ~/Library/MobileDevice/Provisioning\ Profiles
-      - name: TODO - Needs updated with new firebase patterns
-        run: |
-          echo "ERROR: The pipeline doesn't create lib/firebase_options.dart and will fail"
-          exit 1
-      - name: Create environment files
+permissions: {}
+
+jobs:
+  queue-testflight:
+    name: Queue TestFlight upload from main
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'ios/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      RELEASE_SHA: ${{ github.sha }}
+    steps:
+      # The tag selects the app source, not the workflow that gets the Apple key.
+      - run: |
+          gh workflow run release-ios.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            --raw-field release_tag="$RELEASE_TAG" --raw-field release_sha="$RELEASE_SHA"
+
+  testflight:
+    name: Build, sign, and upload the iOS release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    environment: testflight
+    permissions:
+      contents: write
+    concurrency:
+      group: testflight-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      EXPECTED_SHA: ${{ inputs.release_sha }}
+      APP_STORE_CONNECT_KEY_ID: ${{ vars.APP_STORE_CONNECT_KEY_ID }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ vars.APP_STORE_CONNECT_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select the published release source
         env:
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
-          GOOGLE_SERVICE_INFO_PLIST_BASE64: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "class Env {
-            Env._();
-          
-            static const sentryDsn = '$SENTRY_DSN';
-            static const enableErrorTracking = true;
-            static const enableAnalytics = true;
-          }
-          " > ./lib/env.dart
-          echo "SENTRY_DSN=${SENTRY_DSN}" > ./ios/Runner/Config.xcconfig
-          echo -n $GOOGLE_SERVICE_INFO_PLIST_BASE64 | base64 --decode > ./ios/Runner/GoogleService-Info.plist
-      - uses: flutter-actions/setup-flutter@v3
+          if [[ ! "$RELEASE_TAG" =~ ^ios/v[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]; then
+            echo '::error::Expected an iOS tag such as ios/v1.0.10+11.'
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Expected a full SHA for the iOS release commit.'
+            exit 1
+          fi
+          release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isImmutable,assets)
+          if ! jq -e '.isDraft == false and .isImmutable == false' <<< "$release" >/dev/null; then
+            echo '::error::Publish the GitHub release and allow assets to be attached before uploading to TestFlight.'
+            exit 1
+          fi
+          release_sha=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          if [[ "$release_sha" != "$(git rev-parse --verify "$EXPECTED_SHA^{commit}")" ]]; then
+            echo '::error::The tag does not point to the expected release commit.'
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$release_sha" "$GITHUB_SHA"; then
+            echo '::error::The iOS release tag must point to main or one of its ancestors.'
+            exit 1
+          fi
+          release_source="$RUNNER_TEMP/ios-release-source"
+          git worktree add --detach "$release_source" "$release_sha"
+          version=$(awk '/^version:/ { print $2; exit }' "$release_source/pubspec.yaml")
+          if [[ "$RELEASE_TAG" != "ios/v$version" ]]; then
+            echo '::error::The iOS release tag must match version in pubspec.yaml.'
+            exit 1
+          fi
+          ipa_name="tip-calculator-${version%+*}-${version##*+}.ipa"
+          if jq -e --arg name "$ipa_name" 'any(.assets[]; .name == $name)' <<< "$release" >/dev/null; then
+            echo '::error::An IPA is already attached. Check TestFlight or retry the upload with that IPA.'
+            exit 1
+          fi
+          read -r flutter_version < "$release_source/.flutter-version"
+          {
+            echo "RELEASE_SOURCE=$release_source"
+            echo "FLUTTER_VERSION=$flutter_version"
+            echo "ARCHIVE_PATH=$RUNNER_TEMP/Runner.xcarchive"
+            echo "IPA_PATH=$RUNNER_TEMP/$ipa_name"
+          } >> "$GITHUB_ENV"
+
+      - uses: flutter-actions/setup-flutter@0e3ac53a5126c46be01612423cf26b5d59018adc # v5.0
         with:
           channel: stable
-          version:  3.32.2
+          version: ${{ env.FLUTTER_VERSION }}
           cache-sdk: true
-      - run: flutter pub get
-      - run: flutter build ipa --release --no-codesign
-      - name: Sign app
-        run: |
-          xcrun xcodebuild -exportArchive -exportOptionsPlist ./ios/ExportOptions.plist -archivePath ./build/ios/archive/Runner.xcarchive -exportPath ./build/ios/ipa
-      - name: Write Appstore API private key
+
+      - name: Configure and archive the app
         env:
-          APPSTORE_API_PRIVATE_KEY_BASE64: ${{ secrets.APPSTORE_API_PRIVATE_KEY_BASE64 }}
-          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          GOOGLE_SERVICE_INFO_PLIST_BASE64: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST_BASE64 }}
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
         run: |
-          mkdir -p ./private_keys
-          echo -n $APPSTORE_API_PRIVATE_KEY_BASE64 | base64 --decode > ./private_keys/AuthKey_${APPSTORE_API_KEY_ID}.p8
-      - name: Upload app to Testflight
+          config_script="$GITHUB_WORKSPACE/.github/scripts/setup-ios-release.py"
+          cd "$RELEASE_SOURCE"
+          python3 "$config_script"
+          unset GOOGLE_SERVICE_INFO_PLIST_BASE64 SENTRY_DSN
+          flutter pub get --enforce-lockfile
+          flutter build ios --config-only --release --no-codesign --no-pub
+          xcodebuild archive -quiet \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            -derivedDataPath "$RUNNER_TEMP/ios-derived-data" \
+            CODE_SIGN_IDENTITY=- AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO PROVISIONING_PROFILE_REQUIRED=NO
+
+      - name: Write the App Store Connect team key
         env:
-          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
-          APPSTORE_ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          TESTFLIGHT_API_PRIVATE_KEY_BASE64: ${{ secrets.TESTFLIGHT_API_PRIVATE_KEY_BASE64 }}
         run: |
-          xcrun altool --upload-app --type ios -f ./build/ios/ipa/*.ipa --apiKey $APPSTORE_API_KEY_ID --apiIssuer $APPSTORE_ISSUER_ID
-      - name: Clean up keychain and provisioning profile
-        if: always()
+          : "${TESTFLIGHT_API_PRIVATE_KEY_BASE64:?Configure the TestFlight team key secret}"
+          : "${APP_STORE_CONNECT_KEY_ID:?Configure the App Store Connect Key ID variable}"
+          : "${APP_STORE_CONNECT_ISSUER_ID:?Configure the App Store Connect Issuer ID variable}"
+          umask 077
+          key_dir=$(mktemp -d "$RUNNER_TEMP/app-store-connect.XXXXXX")
+          echo "APPLE_KEY_PATH=$key_dir/AuthKey.p8" >> "$GITHUB_ENV"
+          printf '%s' "$TESTFLIGHT_API_PRIVATE_KEY_BASE64" | base64 --decode > "$key_dir/AuthKey.p8"
+          if ! openssl pkey -in "$key_dir/AuthKey.p8" -noout; then
+            echo '::error::The TestFlight team key must be a base64-encoded .p8 file.'
+            exit 1
+          fi
+
+      - name: Cloud-sign and export the IPA
         run: |
-          security delete-keychain $RUNNER_TEMP/app-signing.keychain-db
-          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/build_pp.mobileprovision
+          export_dir="$RUNNER_TEMP/ipa-export"
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE_PATH" \
+            -exportOptionsPlist ios/ExportOptions.plist \
+            -exportPath "$export_dir" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$APPLE_KEY_PATH" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+          ipas=("$export_dir"/*.ipa)
+          if [[ ${#ipas[@]} != 1 || ! -f "${ipas[0]}" ]]; then
+            echo '::error::Expected one signed IPA from Xcode export.'
+            exit 1
+          fi
+          mv "${ipas[0]}" "$IPA_PATH"
+
+      - name: Verify the IPA signatures
+        run: |
+          verify_dir=$(mktemp -d "$RUNNER_TEMP/ipa-verify.XXXXXX")
+          trap 'rm -rf "$verify_dir"' EXIT
+          ditto -x -k "$IPA_PATH" "$verify_dir"
+          apps=("$verify_dir/Payload/"*.app)
+          if [[ ${#apps[@]} != 1 || ! -d "${apps[0]}" ]]; then
+            echo '::error::Expected one app in the exported IPA.'
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "${apps[0]}"
+          for framework in "${apps[0]}"/Frameworks/*.framework; do
+            [[ -d "$framework" ]] || continue
+            codesign --verify --strict --verbose=2 "$framework"
+          done
+
+      - name: Attach the IPA to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" "$IPA_PATH" --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload the same IPA to TestFlight
+        run: |
+          xcrun altool --upload-app -f "$IPA_PATH" \
+            --api-key "$APP_STORE_CONNECT_KEY_ID" \
+            --api-issuer "$APP_STORE_CONNECT_ISSUER_ID" \
+            --p8-file-path "$APPLE_KEY_PATH"
+
+      - name: Remove the Apple key
+        if: always() && env.APPLE_KEY_PATH != ''
+        run: rm -f "$APPLE_KEY_PATH"
