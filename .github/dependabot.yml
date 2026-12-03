@@ -7,6 +7,13 @@ updates:
     groups:
       pub:
         patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
   - package-ecosystem: gradle
     directory: /android
     schedule:

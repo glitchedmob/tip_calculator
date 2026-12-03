@@ -18,7 +18,8 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 version: 1.0.9+10
 
 environment:
-  sdk: ^3.8.1
+  sdk: ^3.14.0
+  flutter: '>=3.50.1'
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -29,7 +30,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  google_fonts: ^8.0.2
+  material_ui: ^1.12.0
+  google_fonts: ^9.0.0
   # Using custom version of this library that makes the ConfigurableExpansionTileState class public
   # as well as it's handleTap method. This allows outside widgets programmatic control
   configurable_expansion_tile:
@@ -39,8 +41,8 @@ dependencies:
   provider: ^6.1.5
   money2: ^6.0.2
   sentry_flutter: ^9.16.0
-  firebase_analytics: ^12.2.0
-  firebase_core: ^4.6.0
+  firebase_analytics: ^13.0.1
+  firebase_core: ^5.1.0
 
 dev_dependencies:
   flutter_test:

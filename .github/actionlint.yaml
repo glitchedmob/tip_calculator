@@ -1,0 +1,4 @@
+# This hosted preview image isn't in actionlint's runner list yet.
+self-hosted-runner:
+  labels:
+    - xcode-27

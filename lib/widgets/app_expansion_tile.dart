@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:configurable_expansion_tile/configurable_expansion_tile.dart';
 
