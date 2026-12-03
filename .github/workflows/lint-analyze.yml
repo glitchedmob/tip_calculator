@@ -1,20 +1,78 @@
-name: Lint & Analyze
+name: Flutter checks
+
 on:
   pull_request:
-    branches:
-      - main
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  lint-analyze:
-    runs-on: ubuntu-latest
+  test:
+    name: Format, analyze, and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: flutter-actions/setup-flutter@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read Flutter version
+        run: |
+          read -r flutter_version < .flutter-version
+          echo "FLUTTER_VERSION=$flutter_version" >> "$GITHUB_ENV"
+      - uses: flutter-actions/setup-flutter@0e3ac53a5126c46be01612423cf26b5d59018adc # v5.0
         with:
           channel: stable
-          version:  3.32.2
+          version: ${{ env.FLUTTER_VERSION }}
           cache-sdk: true
-      - run: flutter pub get
-      - run: dart format --set-exit-if-changed .
-      - run: cp ./lib/env.dart.example ./lib/env.dart
-      - run: cp ./lib/firebase_options.dart.example ./lib/firebase_options.dart
-      - run: flutter analyze
+      - run: python3 .github/scripts/setup-ci-config.py
+      - run: flutter pub get --enforce-lockfile
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze --no-pub
+      - run: flutter test --no-pub
+
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Android
+            runner: ubuntu-24.04
+          - platform: iOS
+            runner: xcode-27
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read Flutter version
+        run: |
+          read -r flutter_version < .flutter-version
+          echo "FLUTTER_VERSION=$flutter_version" >> "$GITHUB_ENV"
+      - uses: flutter-actions/setup-flutter@0e3ac53a5126c46be01612423cf26b5d59018adc # v5.0
+        with:
+          channel: stable
+          version: ${{ env.FLUTTER_VERSION }}
+          cache-sdk: true
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.platform == 'Android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - if: matrix.platform == 'Android'
+        run: flutter config --jdk-dir "$JAVA_HOME"
+      - run: python3 .github/scripts/setup-ci-config.py
+      - run: flutter pub get --enforce-lockfile
+      - name: Build Android APK with the debug key
+        if: matrix.platform == 'Android'
+        run: flutter build apk --release --no-pub
+      - name: Build iOS without signing
+        if: matrix.platform == 'iOS'
+        run: flutter build ios --release --no-codesign --no-pub
